@@ -41,7 +41,7 @@ The issue is the agent's context. Orca starts the agent with a prompt that conta
 
 ## Watch the agent work
 
-You do not need to stay in the agent's tab. The worktree card in the sidebar shows the same status marks that you met in the Orca Basics lesson. When the agent moves from working to idle, Orca sends a notification.
+You do not need to stay in the agent's tab. The worktree card in the sidebar shows a status mark for the agent. When the agent moves from working to idle, Orca sends a notification.
 
 If an amber question mark appears, the agent waits for your permission or answer. Open its tab and reply. Otherwise, let the agent finish.
 

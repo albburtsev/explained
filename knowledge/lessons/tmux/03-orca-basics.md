@@ -45,10 +45,9 @@ The same dialog can also clone a repository with **Clone from URL** or start one
 You need one CLI coding agent, such as Claude Code or Codex, that is already installed and signed in. Orca launches it for you, so you do not type the agent's command yourself.
 
 1. Press `Cmd+N`, or click the **+** next to the project name in the sidebar. A dialog for the new worktree opens.
-2. Check that your project is selected.
-3. Type a short task name in the workspace name field, such as `explain-repo`. The name is optional; without one, Orca picks a name for you.
-4. Pick an agent in **Agent**. You can also choose **Blank Terminal** to start with a plain shell.
-5. Press `Cmd+Enter` or click the create button.
+2. Type a short task name in the workspace name field, such as `explain-repo`. The name is optional; without one, Orca picks a name for you.
+3. Pick an agent in **Agent**. You can also choose **Blank Terminal** to start with a plain shell.
+4. Press `Cmd+Enter` or click the create button.
 
 ![The dialog for a new worktree with fields for the repository, the workspace name, and the agent. Claude is selected as the agent, and the create button is at the bottom right.](./orca-basics/create-workspace-dialog.jpg)
 
@@ -62,20 +61,6 @@ Explain the structure of this repository in five bullet points.
 
 Orca starts supported agents with their full-autonomy flag by default, so the agent does not ask before it runs commands. A worktree keeps the agent's file changes away from your main checkout, but it is not a security sandbox. Start with read-only tasks; the next lesson shows where to change agent permissions.
 
-## Watch agent status
-
-You do not need to open every tab to check on an agent. Agent tabs and sidebar rows show a small status mark:
-
-- a spinner means the agent is working;
-- an amber question mark means it is waiting for your permission or answer;
-- a green dot means it has finished;
-- a red dot means it is blocked, interrupted, or has failed;
-- a gray dot means it is idle.
-
-Orca reads this state from the agent itself. If a tab shows no mark, Orca does not recognize the program in it. Start agents through Orca's agent picker rather than by typing the command in a plain shell.
-
-When an agent exits, its tab shows a **Restart** chip. One click starts the same agent again in the same directory.
-
 ## Work with tabs and splits
 
 Each worktree has its own set of tabs. A few shortcuts cover daily work:
@@ -84,7 +69,6 @@ Each worktree has its own set of tabs. A few shortcuts cover daily work:
 | --- | --- |
 | New terminal tab | `Cmd+T` |
 | New agent tab with your default agent | `Cmd+Option+T` |
-| Close the active tab | `Cmd+W` |
 | Next or previous tab | `Cmd+Shift+]` / `Cmd+Shift+[` |
 
 To split a pane, drag a tab to its edge. The right edge places the tabs side by side. The bottom edge stacks them. Splits can nest, and any tab type can sit next to any other. A terminal tab can also split itself: open its tab menu and choose **Split terminal right** or **Split terminal down**.
@@ -93,7 +77,7 @@ Orca saves the layout for each worktree. When you switch to another worktree, it
 
 ## Jump with Quick Open and the Jump Palette
 
-With a few worktrees open, finding things takes time. Orca has two keyboard tools for this:
+Orca has two keyboard tools for finding things:
 
 - `Quick Open` (`Cmd+P`) searches files in the current worktree and opens the chosen file in an editor tab.
 - The `Jump Palette` (`Cmd+J`) searches every worktree and every open tab. Type part of a project or worktree name and press Enter to go there.
@@ -106,9 +90,7 @@ Orca restores your session on every launch. It brings back the open worktrees, t
 
 Running agents survive a normal quit. A background process owns the terminals, so when you press `Cmd+Q`, agents keep working. This is similar to detaching from a Herdr session. The next launch reconnects to the same processes. The same is true when Orca restarts for an update or crashes.
 
-A reboot or power loss is different. It stops every agent. On the next launch, the layout and the last saved scrollback come back, but the agent processes are gone. Use the **Restart** chip or start the agent again in its tab.
-
-Orca always restores the last session. For a clean start, close the worktrees you no longer need before you quit.
+A reboot or power loss is different. It stops every agent. On the next launch, the layout and the last saved scrollback come back, but the agent processes are gone. Click the **Restart** chip in the agent's tab to start the same agent again in the same directory.
 
 ## Official resources
 

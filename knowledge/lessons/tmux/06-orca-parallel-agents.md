@@ -36,7 +36,7 @@ To see several agents at once, drag a tab to the right or bottom edge of a pane.
 
 ![Claude Code and Codex run side by side in split panes. The sidebar on the left lists workspaces, and the status bar at the bottom shows usage limits.](./orca-parallel-agents/agents-side-by-side.jpg)
 
-You do not need to watch every terminal. Orca tracks each `agent session`, which is one agent CLI running in one terminal in one worktree. The worktree rows in the sidebar show the same status marks as the agent tabs, which you met in the Orca Basics lesson. So one look at the sidebar tells you how every attempt is doing.
+You do not need to watch every terminal. Orca tracks each `agent session`, which is one agent CLI running in one terminal in one worktree. The worktree rows in the sidebar show the same status marks as the agent tabs. So one look at the sidebar tells you how every attempt is doing.
 
 ![The Orca sidebar shows worktree cards with status dots. The selected worktree lists two agents and the question each one is working on.](./orca-parallel-agents/agent-statuses.jpg)
 
