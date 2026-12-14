@@ -1,7 +1,7 @@
 ---
 slug: postgresql/advisory-locks
 title: Advisory Locks
-description: Coordinate application work with PostgreSQL advisory locks, stable numeric keys, and controlled lock lifetimes.
+description: Learn how to keep two servers from running the same report at once and when to wait or skip a run.
 tags:
   - postgresql
   - databases
@@ -9,200 +9,268 @@ tags:
   - locking
 ---
 
-An **advisory lock** protects a numeric key chosen by an application. The key might represent a report rebuild or work for one tenant. PostgreSQL manages conflicting requests for that key. It does not know what the key means, and it does not lock any rows.
+An `advisory lock` lets several copies of an application agree on which one will run a job.
 
-Every caller must use the same key and acquire the lock before doing the protected work. Prefer a constraint, atomic statement, or row lock when it can express the rule directly. Advisory locks help when an operation has no suitable row or table to lock.
+Two servers are set to run the same sales report every hour. The calculation takes several minutes. To avoid doing the work twice, both servers ask PostgreSQL for the same lock.
 
-## Design a stable key convention
+The first server gets the lock and runs the report. If the second server finds the lock taken, it skips this run.
 
-Each advisory-lock function accepts either one `bigint` key or a pair of `integer` keys. The two forms use separate key spaces, so a one-value key never conflicts with a two-value key.
+The lock prevents the two runs from overlapping. If the second server starts after the first one finishes, it can get the lock too.
 
-The two-integer form is convenient when one value identifies a resource type and the other identifies a resource instance:
+## When to use an advisory lock
 
-```text
-(21, tenant_id) means "rebuild this tenant's search index"
-(22, tenant_id) means "generate this tenant's monthly invoice batch"
-```
+PostgreSQL knows which session holds the lock. The application decides what the lock means. Even if someone starts the report manually, the code that runs it must request the same lock.
 
-Define the keys in one shared application module or database function:
+For rules about the data itself, PostgreSQL can often do more of the work:
 
-- The same logical resource always produces the same key.
-- Unrelated resource types cannot accidentally produce the same key.
-- Every service that coordinates the resource uses the same convention.
-- The identifier fits the selected `integer` or `bigint` function signature.
+- A `UNIQUE` constraint rejects a duplicate sale ID, even if a new application forgets to check it.
+- A single `UPDATE` with `WHERE stock >= 3` can check the stock and subtract three items in one step. There is no gap between the check and the change.
+- If you need to read a row before deciding how to change it, `SELECT ... FOR UPDATE` makes other sessions wait before they can update or delete that row.
 
-Prefer an existing stable numeric identifier. Hashing strings can produce collisions, making unrelated work wait. If several values must fit into one `bigint`, document and test the encoding and allowed ranges.
+While the report runs, the store still needs to record and correct sales. An advisory lock lets us coordinate the two servers without locking the sales rows.
 
-Advisory-lock keys are local to a database. Identical keys acquired in different databases do not coordinate with each other.
+## Lock lifetime and mode
 
-## Prefer a transaction-level lock for database work
+First, decide when PostgreSQL should release the lock.
 
-A **transaction-level advisory lock** is released when its transaction commits or rolls back. `pg_advisory_xact_lock` waits to acquire an exclusive lock. This example assumes the two document tables already exist; the practice exercise at the end needs no tables:
+- A `transaction-level lock` lasts until the transaction ends. PostgreSQL releases it automatically on `COMMIT` or `ROLLBACK`.
+- A `session-level lock` lasts until you release it or the database session ends. It can cover several transactions.
+
+At either level, you can choose between two modes.
+
+- In `exclusive mode`, only one session can hold the lock. Other sessions cannot get it in either mode.
+- In `shared mode`, several sessions can hold the lock together. An exclusive request must wait until all of them release it.
+
+For example, several jobs can read a report under shared locks (`pg_advisory_xact_lock_shared`). A job that replaces the report can request an exclusive lock. This works only if all the jobs request the lock before they start.
+
+Only one server should calculate the total, so we choose exclusive mode. The calculation fits in one transaction. A transaction-level lock saves us from having to release it ourselves.
+
+## How PostgreSQL identifies a job
+
+The application gives the lock a numeric `key`. Here is a request with one `bigint` value:
 
 ```sql
-BEGIN;
+SELECT pg_advisory_xact_lock(7001);
+```
 
+You can also use two `integer` values:
+
+```sql
 SELECT pg_advisory_xact_lock(21, 7001);
-
--- Rebuild the application-defined resource for tenant 7001.
-DELETE FROM tenant_search_documents
-WHERE tenant_id = 7001;
-
-INSERT INTO tenant_search_documents (tenant_id, document_id, search_text)
-SELECT tenant_id, id, title || ' ' || body
-FROM tenant_documents
-WHERE tenant_id = 7001;
-
-COMMIT;
 ```
 
-If another transaction holds a conflicting lock on `(21, 7001)`, the `SELECT` waits. Work for `(21, 7002)` can proceed because it uses a different key. At `COMMIT` or `ROLLBACK`, PostgreSQL releases the transaction-level lock automatically; there is no transaction-level unlock function.
+The keys `7001` and `(21, 7001)` identify different locks. Both servers must agree on which one to use. Each database has its own set of keys.
 
-An `UPDATE` that skips this advisory lock can still change rows for tenant `7001`. Keep database constraints for rules that every writer must obey.
+We’ll use the pair. In our application, `21` means “sales report” and `7001` is the store ID. Another server can run a report for store `7002` at the same time using `(21, 7002)`.
 
-Use an explicit transaction. With autocommit, the lock is released as soon as the locking statement finishes. Acquire it before reading the state the decision depends on. At `READ COMMITTED`, following statements get fresh snapshots after the previous holder finishes. Waiting for a lock does not refresh an existing `REPEATABLE READ` or `SERIALIZABLE` snapshot.
+## What waits for the lock?
 
-Keep transactions short and retry the whole transaction after a deadlock or serialization failure, as in the earlier transactions lesson.
+Open two Terminal windows on macOS and run `psql postgresql_course` in each. Call the sessions A and B. In A, create a small table of sales:
 
-## Choose waiting or fail-fast behavior
+```sql
+CREATE TABLE advisory_sales (
+  sale_id integer PRIMARY KEY,
+  store_id integer NOT NULL,
+  amount integer NOT NULL
+);
 
-The function name determines what happens when another session owns a conflicting lock:
+INSERT INTO advisory_sales (sale_id, store_id, amount)
+VALUES (1, 7001, 100), (2, 7001, 50), (3, 7002, 80);
+```
 
-| Behavior | Transaction-level function | Result |
-| --- | --- | --- |
-| Wait | `pg_advisory_xact_lock(...)` | Returns after acquiring the lock. |
-| Try once | `pg_try_advisory_xact_lock(...)` | Returns `true` immediately on success or `false` immediately when unavailable. |
-
-Use the try form when skipping, rescheduling, or reporting "busy" is better than making a request wait:
+In A, start the report and leave the transaction open:
 
 ```sql
 BEGIN;
-
-SELECT pg_try_advisory_xact_lock(21, 7001) AS acquired;
+SELECT pg_advisory_xact_lock(21, 7001);
 ```
 
-Inspect `acquired`. If it is `false`, roll back without running the protected work. If it is `true`, perform the work and commit. This illustrative update assumes `tenant_search_state` already exists:
+The explicit `BEGIN` matters. With autocommit, PostgreSQL would release the lock as soon as the `SELECT` finished.
 
-```sql
--- Run only after acquired is true.
-UPDATE tenant_search_state
-SET rebuilt_at = clock_timestamp()
-WHERE tenant_id = 7001;
-
-COMMIT;
-```
-
-A blocking call suits work that should wait, with a timeout and a way to cancel. Scheduled jobs can often treat `false` as "already running" and skip or reschedule.
-
-## Use session-level locks deliberately
-
-A **session-level advisory lock** lasts across transaction boundaries. `pg_advisory_lock` waits; `pg_try_advisory_lock` returns a Boolean immediately. Release an exclusive session-level lock with `pg_advisory_unlock`:
-
-```sql
-SELECT pg_try_advisory_lock(30, 9001) AS acquired;
-
--- If acquired is true, the same database session may run several transactions.
-
-SELECT pg_advisory_unlock(30, 9001) AS released;
-```
-
-Session scope is useful when one coordinated operation intentionally spans several transactions. It also carries additional obligations:
-
-- A transaction rollback does not release the lock.
-- Repeated acquisitions by the same session stack; each successful acquisition needs a matching unlock.
-- The lock is released when the session ends, but relying on disconnect as routine cleanup hides bugs.
-- A connection pool reuses database connections. Keep the same physical session for acquisition, work, and release. Returning it to the pool with a lock held can block unrelated requests.
-
-After a successful acquisition, use guaranteed cleanup such as a `finally` block and check that `pg_advisory_unlock` returns `true`. Prefer transaction-level locks for work that fits in one transaction.
-
-## Choose exclusive or shared mode
-
-The functions above acquire **exclusive** locks, which conflict with all other sessions' locks on the same key. **Shared** locks allow several sessions to hold a key together. Use `pg_advisory_xact_lock_shared` or `pg_try_advisory_xact_lock_shared` for transaction-level shared locks.
-
-This can allow several readers or one exclusive maintainer, provided both readers and writers follow the same convention. The same conflict rules apply between session-level and transaction-level requests.
-
-Session-level shared locks use `pg_advisory_lock_shared`, `pg_try_advisory_lock_shared`, and the matching `pg_advisory_unlock_shared`. Do not unlock a shared acquisition with the exclusive unlock function.
-
-## Prevent deadlocks and accidental lock sets
-
-Advisory locks participate in PostgreSQL's normal deadlock detection. If one operation needs several keys, every code path should acquire them in the same stable order:
+In B, read and change sales for the same store. Roll back the changes so we can use the original amounts later.
 
 ```sql
 BEGIN;
+SELECT * FROM advisory_sales WHERE store_id = 7001;
+UPDATE advisory_sales SET amount = 120 WHERE sale_id = 1;
+DELETE FROM advisory_sales WHERE sale_id = 2;
+ROLLBACK;
+```
 
+The ordinary `SELECT`, `UPDATE` and `DELETE` all run immediately. PostgreSQL has no link between the key `(21, 7001)` and the rows with `store_id = 7001`. If A had locked those rows with `SELECT ... FOR UPDATE`, the `UPDATE` and `DELETE` would have to wait.
+
+Now run this in B:
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(21, 7001);
+```
+
+B waits because `pg_advisory_xact_lock` requests the same exclusive lock that A holds. The `SELECT` cannot finish until the function gets the lock.
+
+Finish the report in A:
+
+```sql
+SELECT sum(amount) FROM advisory_sales WHERE store_id = 7001;
+COMMIT;
+```
+
+A returns `150` and releases the lock. B now gets the lock and can run the same report again. End the transaction in B with `ROLLBACK;`.
+
+## How to skip a run
+
+Waiting makes sense if both jobs must run in turn. For the hourly report, waiting would just repeat the work. `pg_try_advisory_xact_lock` takes the lock if it is free and returns immediately either way.
+
+In A, take the lock again and leave the transaction open:
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(21, 7001);
+```
+
+In B, paste this whole block into `psql`:
+
+```sql
+BEGIN;
+SELECT pg_try_advisory_xact_lock(21, 7001) AS acquired \gset
+
+\if :acquired
+    SELECT sum(amount) FROM advisory_sales WHERE store_id = 7001;
+    COMMIT;
+\else
+    \echo 'Report is already running'
+    ROLLBACK;
+\endif
+```
+
+`\gset` runs the query and saves the result in the `psql` variable `acquired`. It takes the place of the semicolon here. `\if` checks that variable.
+
+- While A holds the lock, the function returns `false`. B prints `Report is already running` and rolls back without calculating the total.
+- Run `COMMIT;` in A and repeat the block in B. The function now returns `true`. B holds the lock, calculates `150` and releases the lock on `COMMIT`.
+
+You can now run `DROP TABLE advisory_sales;` in A. The remaining examples need no tables.
+
+## When a job spans several transactions
+
+Suppose you calculate the report in batches and commit each batch separately. A transaction-level lock would disappear after the first batch. A session-level lock can cover the entire job.
+
+In A, take the lock and roll back the transaction.
+
+```sql
+BEGIN;
+SELECT pg_advisory_lock(21, 7001);
+ROLLBACK;
+```
+
+In B, check whether the lock is free:
+
+```sql
+SELECT pg_try_advisory_xact_lock(21, 7001);
+```
+
+B gets `false`. By default, `psql` displays `false` as `f` and `true` as `t`. The rollback in A ended the transaction, but A still holds the session-level lock. Release it in A.
+
+```sql
+SELECT pg_advisory_unlock(21, 7001);
+```
+
+The result is `true`. If the same session takes the lock twice, it must release it twice. With a connection pool, keep the same connection for the whole job. Release the lock even if the job fails, before returning the connection to the pool.
+
+## How a deadlock happens
+
+Suppose both servers need to run a combined report for two stores. Follow these steps in order.
+
+**1. A starts with store 7001.**
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(21, 7001);
+```
+
+**2. B starts with store 7002.**
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(21, 7002);
+```
+
+**3. A asks for the lock that B holds.** While the query waits, switch to B.
+
+```sql
+SELECT pg_advisory_xact_lock(21, 7002);
+```
+
+**4. B asks for the lock that A holds.**
+
+```sql
+SELECT pg_advisory_xact_lock(21, 7001);
+```
+
+Now A is waiting for B, and B is waiting for A. Neither can finish. This is a `deadlock`.
+
+PostgreSQL detects the cycle and aborts one transaction. Either session can get the `deadlock detected` error. The other session gets the lock it was waiting for. Run `ROLLBACK;` in both windows to end the example.
+
+To avoid this cycle, have both servers request the locks in the same order, starting with the smaller store ID:
+
+```sql
+BEGIN;
 SELECT pg_advisory_xact_lock(21, 7001);
 SELECT pg_advisory_xact_lock(21, 7002);
-
--- Coordinate work involving both tenants.
-
-COMMIT;
 ```
 
-Ordering by resource type and then numeric identifier is one possible convention. PostgreSQL will abort one transaction if a deadlock still forms; roll back and retry the complete operation.
+Run the block in A, then in B. B waits for `7001` before it has taken `7002`, so A can finish. Run `COMMIT;` in A, then `COMMIT;` in B. If a deadlock occurs in an application, roll back and retry the entire transaction.
 
-When calling lock functions over query results, evaluation order can cause more locks than an attached `LIMIT` suggests. Select the intended keys in a subquery first. This pattern assumes `pending_rebuilds` exists and `resource_id` has type `integer`; run it inside the transaction containing the protected work:
+## Who holds the lock and who is waiting?
 
-```sql
-SELECT pg_advisory_xact_lock(21, selected.resource_id)
-FROM (
-  SELECT resource_id
-  FROM pending_rebuilds
-  WHERE ready
-  ORDER BY resource_id
-  LIMIT 10
-) AS selected;
-```
-
-Advisory locks share PostgreSQL's lock-manager memory with regular locks. They are suitable for bounded coordination, not for locking an unbounded number of rows as a replacement for row locks.
-
-## Inspect active advisory locks
-
-Advisory locks appear in `pg_locks`. The following query shows holders and waiters in the current database:
+In `pg_locks`, `objsubid = 2` selects two-part keys. For our reports, `classid` is the job type (`21`) and `objid` is the store ID. Run this query in the window where the prompt is available.
 
 ```sql
-SELECT
-  pid,
-  mode,
-  granted,
-  waitstart,
-  classid,
-  objid,
-  objsubid
+SELECT pid, objid AS store_id, mode, granted
 FROM pg_locks
 WHERE locktype = 'advisory'
-  AND database = (
-    SELECT oid
-    FROM pg_database
-    WHERE datname = current_database()
-  )
-ORDER BY granted DESC, pid;
+  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND objsubid = 2
+  AND classid = 21
+ORDER BY store_id, granted DESC, pid;
 ```
 
-`granted = false` identifies a waiting request. Use `pg_blocking_pids(pid)` to find its blockers. For two-integer keys, `classid` holds the first key, `objid` the second, and `objsubid` is `2`. For one `bigint`, `classid` and `objid` hold its high and low 32-bit halves, and `objsubid` is `1`.
+For each store, `granted = true` means the process holds the lock. With `granted = false`, the process is waiting. A failed `pg_try_advisory_xact_lock` call leaves no waiting request in `pg_locks`.
 
 ## Official resources
 
 - [Advisory locks](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS)
 - [Advisory lock functions](https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)
+- [`psql` commands](https://www.postgresql.org/docs/current/app-psql.html)
 - [`pg_locks`](https://www.postgresql.org/docs/current/view-pg-locks.html)
 
 ## Practice
 
-Open two macOS Terminal windows connected to `postgresql_course`. In session A, acquire a transaction-level advisory lock and keep the transaction open:
+Use the same two `psql` windows. In A, take the lock for store `7001` and leave the transaction open:
 
 ```sql
 BEGIN;
-SELECT pg_advisory_xact_lock(90, 1);
+SELECT pg_advisory_xact_lock(21, 7001);
 ```
 
-In session B, begin a transaction and try two keys without waiting:
+In B, try both stores without waiting:
 
 ```sql
 BEGIN;
-SELECT pg_try_advisory_xact_lock(90, 1) AS same_resource;
-SELECT pg_try_advisory_xact_lock(90, 2) AS different_resource;
+SELECT pg_try_advisory_xact_lock(21, 7001) AS first_store;
+SELECT pg_try_advisory_xact_lock(21, 7002) AS second_store;
+ROLLBACK;
 ```
 
-Before ending either transaction, inspect advisory rows in `pg_locks` and identify their `pid`, key fields, mode, and granted state. Roll back session B, commit session A, then start a new transaction in session B and try `(90, 1)` again. Roll it back after observing the result.
+Expect `false` for `7001` and `true` for `7002`. The rollback releases B's lock on `7002`.
 
-You are done when the first try for `(90, 1)` returns `false`, the different key returns `true`, and the original key returns `true` after session A commits. No manual unlock or cleanup is required because every lock used transaction scope.
+Now ask B to wait for `7001`:
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(21, 7001);
+```
+
+1. In A, run the `pg_locks` query above. Find two rows for `7001`. Which process is waiting?
+2. Run `COMMIT;` in A. Once B gets the lock, run the same query in A again. Only B should still hold the lock.
+3. Run `ROLLBACK;` in B and check that both rows are gone.
+4. Repeat the deadlock example with the stores in opposite orders, then in the same order. Explain why the second run makes one session wait without causing a deadlock.
